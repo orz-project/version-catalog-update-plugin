@@ -26,6 +26,7 @@ import org.gradle.api.artifacts.MinimalExternalModuleDependency
 import org.gradle.api.artifacts.ModuleIdentifier
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.model.ObjectFactory
+import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
 import org.gradle.api.provider.SetProperty
@@ -54,6 +55,9 @@ abstract class VersionCatalogUpdateExtension @Inject constructor(private val obj
     @get:Nested
     abstract val versionCatalogs: NamedDomainObjectContainer<VersionCatalogConfig>
 
+    @get:Nested
+    abstract val ivyRepositories: IvyRepositoriesConfiguration
+
     @get:Optional
     internal abstract val versionSelector: Property<ModuleVersionSelector>
 
@@ -69,8 +73,24 @@ abstract class VersionCatalogUpdateExtension @Inject constructor(private val obj
         action.execute(keep)
     }
 
+    fun ivyRepositories(action: Action<IvyRepositoriesConfiguration>) {
+        action.execute(ivyRepositories)
+    }
+
     fun versionCatalogs(action: Action<NamedDomainObjectContainer<VersionCatalogConfig>>) {
         action.execute(versionCatalogs)
+    }
+}
+
+abstract class IvyRepositoriesConfiguration : Serializable {
+    abstract val githubReleases: MapProperty<String, String>
+
+    /**
+     * Selects a GitHub Releases Ivy repository for the given module coordinate or plugin id.
+     * The repository must be declared in Gradle and eligible to serve that coordinate.
+     */
+    fun githubRelease(coordinateOrPluginId: String, repository: String) {
+        githubReleases.put(coordinateOrPluginId, repository)
     }
 }
 
@@ -95,11 +115,18 @@ abstract class VersionCatalogConfig @Inject constructor(val name: String) {
     @get:Nested
     abstract val keep: KeepConfiguration
 
+    @get:Nested
+    abstract val ivyRepositories: IvyRepositoriesConfiguration
+
     @get:Optional
     internal abstract val versionSelector: Property<ModuleVersionSelector>
 
     fun versionSelector(selector: ModuleVersionSelector) {
         versionSelector.set(selector)
+    }
+
+    fun ivyRepositories(action: Action<IvyRepositoriesConfiguration>) {
+        action.execute(ivyRepositories)
     }
 }
 

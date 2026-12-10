@@ -34,7 +34,8 @@ abstract class PinsConfigurationInput @Inject constructor(pinConfiguration: PinC
         libraries.set(
             pinConfiguration.libraries.map { libraries ->
                 libraries.map {
-                    it.get().module
+                    val mod = it.get().module
+                    SimpleModuleIdentifier(mod.group, mod.name)
                 }
             }
         )
@@ -50,7 +51,7 @@ abstract class PinsConfigurationInput @Inject constructor(pinConfiguration: PinC
 }
 
 @Suppress("LeakingThis")
-abstract class KeepConfigurationInput @Inject constructor(keepConfiguration: KeepConfiguration) {
+abstract class KeepConfigurationInput @Inject constructor(keepConfiguration: KeepConfiguration) : Serializable {
     abstract val versions: ListProperty<String>
     abstract val keepUnusedVersions: Property<Boolean>
 
@@ -58,6 +59,15 @@ abstract class KeepConfigurationInput @Inject constructor(keepConfiguration: Kee
         keepUnusedVersions.set(keepConfiguration.keepUnusedVersions)
         versions.set(keepConfiguration.versions)
     }
+}
+
+internal data class SimpleModuleIdentifier(
+    private val groupName: String,
+    private val moduleName: String,
+) : ModuleIdentifier, Serializable {
+    override fun getGroup(): String = groupName
+
+    override fun getName(): String = moduleName
 }
 
 internal fun PinsConfigurationInput.getVersionCatalogRefs(): Set<VersionCatalogRef> {

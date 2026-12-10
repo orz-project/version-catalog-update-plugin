@@ -5,7 +5,7 @@
 This plugin helps to keep the versions in a Gradle [version catalog toml file](https://docs.gradle.org/current/userguide/platforms.html) up to date.
 
 # Getting started
-This plugin requires Gradle 7.2 or up. [Version catalogs](https://docs.gradle.org/current/userguide/platforms.html) are a Gradle incubating feature for versions lower than 7.4, check out the documentation on how to enable this feature for those versions.
+This plugin requires Gradle 8.14.2 or up. Updating dependencies uses Gradle's execution-time dependency resolution services to support the configuration cache.
 
 The version catalog plugin is hosted on the [Gradle Plugin portal](https://plugins.gradle.org/plugin/nl.littlerobots.version-catalog-update) and Maven Central. [Snapshots](#snapshot-versions) are only published to Maven Central. To use Maven Central, be sure to include
 it in your plugin repositories, for example in `settings.gradle`:
@@ -45,6 +45,45 @@ When using the plugins block, the classpath dependency is `nl.littlerobots.vcu:p
 
 ## Defining repositories
 The plugin needs to be able to resolve the dependencies of your project. This means that you'll have to configure repositories for the root project and not just for your subproject(s). If dependencies cannot be resolved, the plugin will tell you. The easiest way to do declare repositories for your project is to [declare your dependencies in settings.gradle](https://docs.gradle.org/current/userguide/centralizing_repositories.html). Also note that plugins will be resolved using the repositories declared in [pluginManagement configuration](pluginManagement).
+
+### GitHub Releases and local Ivy repositories
+
+For Ivy repositories hosted in GitHub Releases, the plugin can discover versions through the GitHub Releases API when Gradle's dynamic version lookup cannot resolve them. Declare the repository's artifact and descriptor patterns as usual. For example, a repository with flat release assets can be configured in `build.gradle`.
+
+```groovy
+repositories {
+    ivy {
+        url = uri("https://github.com/OWNER/REPOSITORY/releases/download")
+        patternLayout {
+            artifact("[revision]/[artifact]-[revision].[ext]")
+            ivy("[revision]/[module]-[revision]-ivy.xml")
+        }
+        metadataSources {
+            ivyDescriptor()
+            artifact()
+        }
+        content {
+            includeModule("example.group", "sample")
+        }
+    }
+}
+```
+
+The plugin infers the GitHub repository from its download URL. An explicit mapping can be configured for a library coordinate or plugin id in the `versionCatalogUpdate` block.
+
+```groovy
+versionCatalogUpdate {
+    ivyRepositories {
+        githubRelease("example.group:sample", "OWNER/REPOSITORY")
+    }
+}
+```
+
+Mappings also apply to additional catalogs and can be overridden within their individual `ivyRepositories` blocks. The mapped repository must be declared in Gradle and its content rules must allow the coordinate. Plugin repositories are declared in `pluginManagement.repositories` in `settings.gradle`.
+
+For authenticated GitHub API requests, set the `github.token` Gradle property, `GITHUB_TOKEN`, or `GH_TOKEN`, in that order of precedence. Tokens are read when the update task executes.
+
+Local file-based Ivy repositories also support version discovery by scanning release files. Candidates must match the declared artifact or descriptor patterns. GitHub release timestamps and local file modification times determine candidate order, while the configured version selector and version comparison prevent numeric version downgrades.
 
 ## Upgrading
 Earlier versions of this plugin used the  [versions plugin](https://github.com/ben-manes/gradle-versions-plugin) to resolve
@@ -105,6 +144,8 @@ To update the catalog file at any time run `./gradlew versionCatalogUpdate`. Thi
 * `bundles` will be updated so that they only contain valid keys. Keys in a bundle will be sorted.
 
 Versions that are not used and not marked to be kept will be removed when the catalog is updated. This is [configurable](#configuration).
+
+The update task supports `./gradlew versionCatalogUpdate --configuration-cache`. Dependency resolution runs after prerequisite tasks, including when the configuration cache is reused, so a preceding publication task can make new versions available in the same build.
 
 ### Interactive mode
 Updating all dependencies at once is without testing is generally not recommended. When using a version control system, changes to the version catalog can be rolled back
@@ -426,6 +467,12 @@ versionCatalogUpdate {
 }
 ```
 </details>
+
+## Building an Ivy release
+
+Run `./gradlew :plugin:assembleIvyRelease` to create the shaded plugin JAR, its Ivy descriptor, the plugin marker descriptor, and SHA-256 checksum files under `build/ivy-release/<version>/`. The version is formed from `vcu.release.version` and `vcu.release.revision` in `gradle.properties`, using `major.minor.patch-rN`. It can be overridden with `-Pdeploy.version=1.1.2-r2`.
+
+The manual **Release Ivy Artifacts** GitHub Actions workflow runs checks, assembles and verifies the artifacts, and uploads them as a workflow artifact. Enabling its `publish` input also creates a GitHub Release using the same version as its tag.
 
 ## Snapshot versions
 For snapshots versions add the Sonatype snapshot repository `https://oss.sonatype.org/content/repositories/snapshots/`.

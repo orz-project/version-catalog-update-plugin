@@ -1,3 +1,9 @@
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
+
 plugins {
     id 'java-gradle-plugin'
     alias(libs.plugins.kotlin.jvm)
@@ -36,6 +42,8 @@ kotlin {
 }
 
 tasks.named('shadowJar', com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar) {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
     mergeServiceFiles()
     relocate 'com.fasterxml.jackson', "shadow.com.fasterxml.jackson"
     archiveClassifier.set("")
@@ -45,7 +53,95 @@ configurations.api.dependencies.remove dependencies.gradleApi()
 
 dependencies {
     implementation(project(path: ":catalog"))
+    implementation(libs.jackson.dataformat.toml) {
+        exclude(group: "org.jetbrains.kotlin:kotlin-stdlib")
+        exclude(group: "org.jetbrains.kotlin:kotlin-stdlib-jdk8")
+    }
     shadow gradleApi()
     testImplementation libs.junit
     testImplementation gradleTestKit()
+}
+
+tasks.register("assembleIvyRelease") {
+    group = "publishing"
+    description = "Assemble flat Ivy release artifacts and SHA-256 checksums"
+    def shadowJarTask = tasks.named("shadowJar", com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar)
+    dependsOn(shadowJarTask)
+
+    def releaseVersionProp = providers.gradleProperty("vcu.release.version").get()
+    def releaseRevisionProp = providers.gradleProperty("vcu.release.revision").get()
+    def artifactVersion = providers.gradleProperty("deploy.version")
+        .orElse("${releaseVersionProp}-r${releaseRevisionProp}")
+        .get()
+    if (!(artifactVersion ==~ /[0-9]+\.[0-9]+\.[0-9]+-r[1-9][0-9]*/)) {
+        throw new GradleException("Ivy release version must use major.minor.patch-rN")
+    }
+
+    def jarFileProvider = shadowJarTask.flatMap { it.archiveFile }
+    def outputDirProvider = rootProject.layout.buildDirectory.dir("ivy-release/${artifactVersion}")
+    def jarName = "plugin-${artifactVersion}.jar"
+    def pluginIvyName = "plugin-${artifactVersion}-ivy.xml"
+    def markerIvyName = "nl.littlerobots.version-catalog-update.gradle.plugin-${artifactVersion}-ivy.xml"
+    def artifactNames = [jarName, pluginIvyName, markerIvyName]
+
+    inputs.file(jarFileProvider)
+    inputs.property("artifactVersion", artifactVersion)
+    outputs.files(outputDirProvider.map { outputDir ->
+        artifactNames.collectMany { name -> [outputDir.file(name), outputDir.file("${name}.sha256")] }
+    })
+
+    def pluginIvyContent = """<?xml version="1.0" encoding="UTF-8"?>
+<ivy-module version="2.0">
+  <info organisation="nl.littlerobots.vcu" module="plugin" revision="${artifactVersion}" status="release"/>
+  <configurations>
+    <conf name="default" visibility="public" extends="runtime,master"/>
+    <conf name="master" visibility="public"/>
+    <conf name="compile" visibility="public"/>
+    <conf name="runtime" visibility="public" extends="compile"/>
+  </configurations>
+  <publications>
+    <artifact name="plugin" type="jar" ext="jar" conf="master"/>
+  </publications>
+</ivy-module>
+"""
+
+    def markerIvyContent = """<?xml version="1.0" encoding="UTF-8"?>
+<ivy-module version="2.0">
+  <info organisation="nl.littlerobots.version-catalog-update" module="nl.littlerobots.version-catalog-update.gradle.plugin" revision="${artifactVersion}" status="release"/>
+  <configurations>
+    <conf name="default" visibility="public" extends="runtime,master"/>
+    <conf name="master" visibility="public"/>
+    <conf name="compile" visibility="public"/>
+    <conf name="runtime" visibility="public" extends="compile"/>
+  </configurations>
+  <publications/>
+  <dependencies>
+    <dependency org="nl.littlerobots.vcu" name="plugin" rev="${artifactVersion}" conf="runtime-&gt;default"/>
+  </dependencies>
+</ivy-module>
+"""
+
+    doLast {
+        def outputDir = outputDirProvider.get().asFile
+        Files.createDirectories(outputDir.toPath())
+        def writeText = { File file, String content ->
+            Files.writeString(file.toPath(), content, StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+        }
+
+        def jarTarget = new File(outputDir, jarName)
+        Files.copy(jarFileProvider.get().asFile.toPath(), jarTarget.toPath(), StandardCopyOption.REPLACE_EXISTING)
+
+        def pluginIvyTarget = new File(outputDir, pluginIvyName)
+        writeText(pluginIvyTarget, pluginIvyContent)
+
+        def markerIvyTarget = new File(outputDir, markerIvyName)
+        writeText(markerIvyTarget, markerIvyContent)
+
+        def digest = MessageDigest.getInstance("SHA-256")
+        [jarTarget, pluginIvyTarget, markerIvyTarget].each { file ->
+            def hex = digest.digest(file.bytes).collect { String.format("%02x", it) }.join("")
+            writeText(new File(outputDir, "${file.name}.sha256"), "${hex}  ${file.name}\n")
+        }
+    }
 }

@@ -27,13 +27,23 @@ import nl.littlerobots.vcu.model.resolveVersions
 import nl.littlerobots.vcu.model.resolvedVersion
 import nl.littlerobots.vcu.model.sortKeys
 import nl.littlerobots.vcu.model.updateFrom
+import nl.littlerobots.vcu.plugin.resolver.DefaultGitHubReleasesFetcher
 import nl.littlerobots.vcu.plugin.resolver.DependencyResolver
 import nl.littlerobots.vcu.plugin.resolver.DependencyResolverResult
+import nl.littlerobots.vcu.plugin.resolver.IvyReleaseResolver
+import nl.littlerobots.vcu.plugin.resolver.IvyRepositorySource
 import nl.littlerobots.vcu.plugin.resolver.ModuleVersionSelector
+import nl.littlerobots.vcu.plugin.resolver.RepositoryConfiguration
 import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
 import org.gradle.api.artifacts.ModuleIdentifier
+import org.gradle.api.artifacts.repositories.IvyArtifactRepository
+import org.gradle.api.internal.artifacts.DependencyManagementServices
+import org.gradle.api.internal.artifacts.DependencyResolutionServices
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.ProviderFactory
 import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Internal
@@ -41,11 +51,14 @@ import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.options.Option
+import org.gradle.internal.Describables
+import org.gradle.internal.DisplayName
 import org.gradle.util.GradleVersion
 import org.xml.sax.SAXException
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import javax.inject.Inject
 import javax.xml.parsers.SAXParserFactory
 
 abstract class VersionCatalogUpdateTask : DefaultTask() {
@@ -89,6 +102,24 @@ abstract class VersionCatalogUpdateTask : DefaultTask() {
     @get:Internal
     internal abstract val versionSelector: Property<ModuleVersionSelector>
 
+    @get:Internal
+    internal abstract val libraryRepositories: ListProperty<RepositoryConfiguration>
+
+    @get:Internal
+    internal abstract val pluginRepositories: ListProperty<RepositoryConfiguration>
+
+    @get:Internal
+    internal abstract val pluginManagementRepositories: ListProperty<RepositoryConfiguration>
+
+    @get:Internal
+    internal abstract val explicitGitHubRepositories: MapProperty<String, String>
+
+    @get:Inject
+    protected abstract val dependencyManagementServices: DependencyManagementServices
+
+    @get:Inject
+    protected abstract val providers: ProviderFactory
+
     fun versionSelector(filter: ModuleVersionSelector) {
         versionSelector.set(filter)
     }
@@ -118,20 +149,55 @@ abstract class VersionCatalogUpdateTask : DefaultTask() {
         }
     }
 
+    private fun newDetachedResolver(): DependencyResolutionServices {
+        val factory = DependencyManagementServices::class.java.methods.single {
+            it.name == "newDetachedResolver" && it.parameterCount == 1
+        }
+        val parameterType = factory.parameterTypes.single()
+        // Newer Gradle releases use dependency management parameters instead of a domain object context.
+        val parameter = if (parameterType.name == "org.gradle.api.internal.DomainObjectContext") {
+            Class.forName("org.gradle.api.internal.initialization.StandaloneDomainObjectContext")
+                .getField("ANONYMOUS").get(null)
+        } else {
+            parameterType.getMethod("forDetachedJvmEnvironment", DisplayName::class.java)
+                .invoke(null, Describables.of("version catalog update"))
+        }
+        return factory.invoke(dependencyManagementServices, parameter) as DependencyResolutionServices
+    }
+
     private fun resolveCatalog(currentCatalog: VersionCatalog): DependencyResolverResult {
-        val dependencyResolver = DependencyResolver()
-
-        val result = dependencyResolver.resolveFromCatalog(
-            project.configurations.detachedConfiguration(),
-            project.configurations.detachedConfiguration(),
-            project.buildscript.configurations.detachedConfiguration(),
-            project.buildscript.configurations.detachedConfiguration(),
-            project.dependencies,
+        val libraries = newDetachedResolver()
+        val plugins = newDetachedResolver()
+        val libraryRepos = libraryRepositories.get().map { it.addTo(libraries.resolveRepositoryHandler) }
+        val pluginRepos = pluginRepositories.get().map { it.addTo(plugins.resolveRepositoryHandler) }
+        val selector = versionSelector.get()
+        val result = DependencyResolver().resolveFromCatalog(
+            libraries.configurationContainer.detachedConfiguration(),
+            libraries.configurationContainer.detachedConfiguration(),
+            plugins.configurationContainer.detachedConfiguration(),
+            plugins.configurationContainer.detachedConfiguration(),
+            libraries.dependencyHandler,
             currentCatalog,
-            versionSelector.get()
+            selector,
         )
-
-        return result
+        val pluginIvyRepos = if (pluginManagementRepositories.get().isEmpty()) {
+            pluginRepos
+        } else {
+            val repositories = newDetachedResolver()
+                .resolveRepositoryHandler
+            pluginManagementRepositories.get().map { it.addTo(repositories) }
+        }
+        val token = providers.gradleProperty("github.token").orNull?.takeIf(String::isNotBlank)
+            ?: githubEnvironmentToken(System::getenv)
+        val githubFetcher = DefaultGitHubReleasesFetcher(token = token, logger = logger)
+        return IvyReleaseResolver(githubFetcher = githubFetcher, logger = logger).resolveUnresolved(
+            currentCatalog = currentCatalog,
+            result = result,
+            libraryRepositories = libraryRepos.filterIsInstance<IvyArtifactRepository>().mapNotNull(IvyRepositorySource::from),
+            pluginRepositories = pluginIvyRepos.filterIsInstance<IvyArtifactRepository>().mapNotNull(IvyRepositorySource::from),
+            moduleVersionSelector = selector,
+            explicitGithubRepos = explicitGitHubRepositories.get(),
+        )
     }
 
     @TaskAction

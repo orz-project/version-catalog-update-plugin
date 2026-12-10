@@ -333,14 +333,13 @@ internal class DependencyResolver {
     ) {
         configuration.isTransitive = false
         configuration.isCanBeResolved = true
-        configuration.isVisible = false
         configuration.isCanBeConsumed = false
         configuration.resolutionStrategy.componentSelection { rules ->
             rules.all {
                 componentSelection(it)
             }
         }
-        configuration.resolutionStrategy.cacheDynamicVersionsFor(60, TimeUnit.MINUTES)
+        configuration.resolutionStrategy.cacheDynamicVersionsFor(0, TimeUnit.SECONDS)
     }
 }
 
