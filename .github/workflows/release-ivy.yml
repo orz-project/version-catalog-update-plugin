@@ -1,0 +1,80 @@
+name: Release Ivy Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish a GitHub Release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build and Test Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK toolchain
+        uses: actions/setup-java@v6
+        with:
+          java-version: |
+            11
+            17
+          distribution: 'temurin'
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          release_version=$(sed -n 's/^vcu\.release\.version=//p' gradle.properties | tr -d '\r')
+          release_revision=$(sed -n 's/^vcu\.release\.revision=//p' gradle.properties | tr -d '\r')
+          if [[ ! "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid vcu.release.version in gradle.properties: '$release_version'" >&2
+            exit 1
+          fi
+          if [[ ! "$release_revision" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid vcu.release.revision in gradle.properties: '$release_revision'" >&2
+            exit 1
+          fi
+          echo "version=${release_version}-r${release_revision}" >> "$GITHUB_OUTPUT"
+
+      - name: Run checks and assemble Ivy release
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: ./gradlew --no-daemon --stacktrace check :plugin:assembleIvyRelease "-Pdeploy.version=$RELEASE_VERSION"
+
+      - name: Verify SHA-256 checksums
+        working-directory: build/ivy-release/${{ steps.ver.outputs.version }}
+        run: sha256sum --strict -c -- *.sha256
+
+      - name: Upload Ivy release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: version-catalog-update-plugin-${{ github.run_attempt }}
+          path: build/ivy-release/${{ steps.ver.outputs.version }}/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: inputs.publish
+        working-directory: build/ivy-release/${{ steps.ver.outputs.version }}
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.ver.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" ./* --clobber
+          else
+            gh release create "$RELEASE_TAG" ./* \
+              --target "$COMMIT" \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+          fi

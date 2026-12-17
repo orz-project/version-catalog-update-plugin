@@ -15,12 +15,13 @@
 */
 package nl.littlerobots.vcu.plugin
 
-import nl.littlerobots.vcu.VersionCatalogParser
-import nl.littlerobots.vcu.plugin.resolver.DependencyResolver
+import nl.littlerobots.vcu.plugin.resolver.RepositoryConfiguration
 import nl.littlerobots.vcu.plugin.resolver.VersionSelectors
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
+import org.gradle.api.initialization.Settings
+import org.gradle.api.initialization.resolve.RepositoriesMode
 import org.gradle.util.GradleVersion
 
 internal const val UPDATE_TASK_NAME = "versionCatalogUpdate"
@@ -29,8 +30,8 @@ internal const val EXTENSION_NAME = "versionCatalogUpdate"
 
 class VersionCatalogUpdatePlugin : Plugin<Project> {
     override fun apply(project: Project) {
-        if (GradleVersion.current() < GradleVersion.version("7.4")) {
-            throw GradleException("Gradle 7.4 or greater is required for this plugin")
+        if (GradleVersion.current() < GradleVersion.version("8.14.2")) {
+            throw GradleException("Gradle 8.14.2 or greater is required for this plugin")
         }
 
         if (project != project.rootProject) {
@@ -63,39 +64,27 @@ class VersionCatalogUpdatePlugin : Plugin<Project> {
     }
 
     private fun configureApplyTask(project: Project, versionCatalogConfig: VersionCatalogConfig) {
+        val objects = project.objects
         project.tasks.register(
             "${VersionCatalogApplyUpdatesTask.TASK_NAME}${versionCatalogConfig.name.capitalize()}",
             VersionCatalogApplyUpdatesTask::class.java
         ) { task ->
             task.sortByKey.set(versionCatalogConfig.sortByKey)
             task.groupVersionRefs.set(versionCatalogConfig.groupVersionRefs)
-            task.keep.set(
-                project.provider {
-                    project.objects.newInstance(
-                        KeepConfigurationInput::class.java,
-                        versionCatalogConfig.keep
-                    )
-                }
-            )
+            task.keep.set(objects.newInstance(KeepConfigurationInput::class.java, versionCatalogConfig.keep))
             task.catalogFile.set(versionCatalogConfig.catalogFile)
         }
     }
 
     private fun configureFormatTask(project: Project, versionCatalogConfig: VersionCatalogConfig) {
+        val objects = project.objects
         project.tasks.register(
             "$FORMAT_TASK_NAME${versionCatalogConfig.name.capitalize()}",
             VersionCatalogFormatTask::class.java
         ) { task ->
             task.sortByKey.set(versionCatalogConfig.sortByKey)
             task.groupVersionRefs.set(versionCatalogConfig.groupVersionRefs)
-            task.keep.set(
-                project.provider {
-                    project.objects.newInstance(
-                        KeepConfigurationInput::class.java,
-                        versionCatalogConfig.keep
-                    )
-                }
-            )
+            task.keep.set(objects.newInstance(KeepConfigurationInput::class.java, versionCatalogConfig.keep))
             task.catalogFile.set(versionCatalogConfig.catalogFile)
             task.outputs.file(versionCatalogConfig.catalogFile.asFile)
         }
@@ -103,70 +92,49 @@ class VersionCatalogUpdatePlugin : Plugin<Project> {
 
     private fun configureExperimentalUpdateTask(project: Project, versionCatalogConfig: VersionCatalogConfig) {
         val extension = project.extensions.getByType(VersionCatalogUpdateExtension::class.java)
-        val catalogUpdatesTask =
-            project.tasks.register(
-                "${UPDATE_TASK_NAME}${versionCatalogConfig.name.capitalize()}",
-                VersionCatalogUpdateTask::class.java
-            )
-        catalogUpdatesTask.configure { task ->
-            task.pins.set(
-                project.provider {
-                    project.objects.newInstance(
-                        PinsConfigurationInput::class.java,
-                        versionCatalogConfig.pins
-                    )
-                }
-            )
-            task.keep.set(
-                project.provider {
-                    project.objects.newInstance(
-                        KeepConfigurationInput::class.java,
-                        versionCatalogConfig.keep
-                    )
-                }
-            )
+        val objects = project.objects
+        val updateTask = project.tasks.register(
+            "$UPDATE_TASK_NAME${versionCatalogConfig.name.capitalize()}",
+            VersionCatalogUpdateTask::class.java,
+        ) { task ->
+            task.pins.set(objects.newInstance(PinsConfigurationInput::class.java, versionCatalogConfig.pins))
+            task.keep.set(objects.newInstance(KeepConfigurationInput::class.java, versionCatalogConfig.keep))
             task.sortByKey.set(versionCatalogConfig.sortByKey)
             task.groupVersionRefs.set(versionCatalogConfig.groupVersionRefs)
             task.catalogFile.set(versionCatalogConfig.catalogFile.asFile)
+            task.versionSelector.convention(
+                versionCatalogConfig.versionSelector.orElse(extension.versionSelector).orElse(VersionSelectors.PREFER_STABLE)
+            )
+            task.explicitGitHubRepositories.set(
+                extension.ivyRepositories.githubReleases.zip(versionCatalogConfig.ivyRepositories.githubReleases) { defaults, overrides ->
+                    defaults + overrides
+                }
+            )
             task.outputs.upToDateWhen { false }
         }
 
-        project.afterEvaluate {
-            val versionSelector = when {
-                versionCatalogConfig.versionSelector.isPresent -> versionCatalogConfig.versionSelector.get()
-                extension.versionSelector.isPresent -> extension.versionSelector.get()
-                else -> VersionSelectors.PREFER_STABLE
-            }
-            val catalogFile = versionCatalogConfig.catalogFile.get()
-            if (!catalogFile.asFile.exists()) return@afterEvaluate
-
-            val catalogText = project.providers.fileContents(catalogFile).asText.get()
-            val currentCatalog = VersionCatalogParser().parse(catalogText.byteInputStream())
-            val currentLibraryConfiguration = project.configurations.detachedConfiguration()
-            val libraryConfiguration = project.configurations.detachedConfiguration()
-            val currentPluginConfiguration = project.buildscript.configurations.detachedConfiguration()
-            val pluginConfiguration = project.buildscript.configurations.detachedConfiguration()
-
-            val acceptedVersions = DependencyResolver().resolveCatalogConfigurations(
-                currentCatalog,
-                currentLibraryConfiguration,
-                libraryConfiguration,
-                currentPluginConfiguration,
-                pluginConfiguration,
-                project.dependencies,
-                versionSelector
-            )
-
-            catalogUpdatesTask.configure { configuredTask ->
-                configuredTask.currentLibraryResolution = currentLibraryConfiguration.incoming.resolutionResult.rootComponent
-                configuredTask.libraryResolution = libraryConfiguration.incoming.resolutionResult.rootComponent
-                configuredTask.currentPluginResolution = currentPluginConfiguration.incoming.resolutionResult.rootComponent
-                configuredTask.pluginResolution = pluginConfiguration.incoming.resolutionResult.rootComponent
-                configuredTask.acceptedLibraryVersions = project.provider { acceptedVersions.first.toMap() }
-                configuredTask.acceptedPluginVersions = project.provider { acceptedVersions.second.toMap() }
+        project.gradle.taskGraph.whenReady { graph ->
+            if (graph.hasTask(":${updateTask.name}")) {
+                val task = updateTask.get()
+                val settings = findSettings(project)
+                val dependencyManagement = settings?.dependencyResolutionManagement
+                val libraries = when (dependencyManagement?.repositoriesMode?.orNull) {
+                    RepositoriesMode.PREFER_SETTINGS, RepositoriesMode.FAIL_ON_PROJECT_REPOS -> dependencyManagement.repositories
+                    RepositoriesMode.PREFER_PROJECT, null ->
+                        project.repositories.takeIf { it.isNotEmpty() } ?: dependencyManagement?.repositories
+                }
+                task.libraryRepositories.set(libraries?.map(RepositoryConfiguration::from).orEmpty())
+                task.pluginRepositories.set(project.buildscript.repositories.map(RepositoryConfiguration::from))
+                val plugins = settings?.pluginManagement?.repositories?.takeIf { it.isNotEmpty() }
+                task.pluginManagementRepositories.set(plugins?.map(RepositoryConfiguration::from).orEmpty())
             }
         }
     }
+
+    private fun findSettings(project: Project): Settings? =
+        runCatching {
+            project.gradle.javaClass.getMethod("getSettings").invoke(project.gradle) as? Settings
+        }.getOrNull()
 }
 
 private fun VersionCatalogConfig.applyDefaultSettings(extension: VersionCatalogUpdateExtension): VersionCatalogConfig {
@@ -175,6 +143,7 @@ private fun VersionCatalogConfig.applyDefaultSettings(extension: VersionCatalogU
     pins.applyDefaultSettings(extension.pins)
     keep.applyDefaultSettings(extension.keep)
     keep.keepUnusedVersions.convention(extension.keep.keepUnusedVersions)
+    ivyRepositories.applyDefaultSettings(extension.ivyRepositories)
     return this
 }
 
@@ -187,4 +156,8 @@ private fun PinConfiguration.applyDefaultSettings(source: PinConfiguration) {
 
 private fun KeepConfiguration.applyDefaultSettings(source: KeepConfiguration) {
     versions.convention(source.versions)
+}
+
+private fun IvyRepositoriesConfiguration.applyDefaultSettings(source: IvyRepositoriesConfiguration) {
+    githubReleases.convention(source.githubReleases)
 }
